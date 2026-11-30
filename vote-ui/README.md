@@ -1,36 +1,55 @@
-This is a [Next.js](https://nextjs.org) project bootstrapped with [`create-next-app`](https://nextjs.org/docs/app/api-reference/cli/create-next-app).
+# vote-ui
 
-## Getting Started
+The Next.js 14 front end of QuickBallot. Users pick a poll, cast a vote and view the results.
 
-First, run the development server:
+## API proxy
+
+The browser calls relative paths. The Next.js server forwards them to the backend services:
+
+| Path | Service | Default target |
+|------|---------|----------------|
+| `/api/polls` and below | vote-api | `http://vote-api:8080` |
+| `/api/results` and below | results-api | `http://results-api:8000` |
+
+The targets come from `VOTE_API_INTERNAL_URL` and `RESULTS_API_INTERNAL_URL`. For a production build, the proxy targets are fixed when `next build` runs. Setting the variables when the server starts does not change them. The Dockerfile declares no build arguments for them, so the image uses the defaults.
+
+The home page also fetches the poll list on the server. It reads `VOTE_API_INTERNAL_URL` at runtime.
+
+## Node.js version
+
+The Dockerfile builds and runs the service on Node.js 24 (`node:24-alpine`).
+
+## Run with Docker Compose
+
+From the repository root:
 
 ```bash
-npm run dev
-# or
-yarn dev
-# or
-pnpm dev
-# or
-bun dev
+cp .env.example .env    # then set DB_PASSWORD
+docker compose up --build
 ```
 
-Open [http://localhost:3000](http://localhost:3000) with your browser to see the result.
+This starts PostgreSQL, vote-api, results-api and vote-ui. Open <http://localhost:3000>.
 
-You can start editing the page by modifying `app/page.tsx`. The page auto-updates as you edit the file.
+## Run the development server
 
-This project uses [`next/font`](https://nextjs.org/docs/app/building-your-application/optimizing/fonts) to automatically optimize and load [Geist](https://vercel.com/font), a new font family for Vercel.
+Start the two APIs with Docker Compose. This needs the `.env` file described above. From the repository root:
 
-## Learn More
+```bash
+docker compose up --build -d vote-api results-api
+```
 
-To learn more about Next.js, take a look at the following resources:
+Then start vote-ui and point it at the published ports:
 
-- [Next.js Documentation](https://nextjs.org/docs) - learn about Next.js features and API.
-- [Learn Next.js](https://nextjs.org/learn) - an interactive Next.js tutorial.
+```bash
+cd vote-ui
+npm ci
+VOTE_API_INTERNAL_URL=http://localhost:8080 \
+RESULTS_API_INTERNAL_URL=http://localhost:8000 \
+npm run dev
+```
 
-You can check out [the Next.js GitHub repository](https://github.com/vercel/next.js) - your feedback and contributions are welcome!
+Open <http://localhost:3000>. The default targets are Compose service names, which do not resolve outside the Compose network, so both variables are needed here.
 
-## Deploy on Vercel
+## Health check
 
-The easiest way to deploy your Next.js app is to use the [Vercel Platform](https://vercel.com/new?utm_medium=default-template&filter=next.js&utm_source=create-next-app&utm_campaign=create-next-app-readme) from the creators of Next.js.
-
-Check out our [Next.js deployment documentation](https://nextjs.org/docs/app/building-your-application/deploying) for more details.
+`GET /api/health` returns `{"status":"ok"}`. It does not call vote-api or results-api, so it shows only that the Next.js server is responding.

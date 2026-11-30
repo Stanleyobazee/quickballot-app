@@ -18,47 +18,43 @@ A polyglot microservices voting application built with a three-tier architecture
 - VPC with public, private and database subnets across three availability zones, an optional NAT gateway and an S3 gateway endpoint
 - Private ECR repositories with immutable tags, scan on push and lifecycle policies
 - Route 53 delegated zone and ACM certificate
-- Pull request checks: terraform fmt, validate, tflint and a Trivy misconfiguration scan
+- Optional EKS cluster and RDS PostgreSQL, each behind a Terraform switch that is off by default
+- Kubernetes manifests, a database migration Job and an ALB Ingress with HTTPS
+- Blue-green releases: a blue and a green Deployment for each service, tested through preview Services before traffic moves
+- Scripts for bring-up, the DNS record and teardown, including installation of the AWS Load Balancer Controller
+- GitHub Actions workflows for Terraform checks and plans, application CI, image release and manual deployment
+- Three GitHub OIDC roles for CI (plan, push, deploy). The workflows use no stored AWS access keys
 
 **Planned**
 
-- RDS PostgreSQL in private subnets and EKS with blue-green deployments
-- IAM roles for CI (GitHub OIDC) and workloads (IRSA)
-- Per-service CI/CD: tests, image build, push to ECR, deploy
 - Monitoring with Prometheus, Grafana and Alertmanager
-- API-level tests and database migrations
+- API-level tests and versioned database migrations
+- Dependency upgrades, after which library findings gate CI
 
-The Architecture and Tech Stack sections below describe the target design.
+The cloud environment is short-lived, so "implemented" does not mean that it is running now.
 
 ---
 
 ## Architecture
 
 ```
-                        ┌─────────────────────────────┐
-                        │       GitHub Actions         │
-                        │       CI/CD Pipeline         │
-                        └──────────────┬──────────────┘
-                                       │
-              ┌────────────────────────▼────────────────────────┐
-              │                  AWS EKS                        │
-              │                                                  │
-              │  ┌──────────────┐   ┌──────────────┐           │
-              │  │   vote-ui    │   │  results-api  │           │
-              │  │  (Next.js)   │   │   (FastAPI)   │           │
-              │  └──────┬───────┘   └──────┬────────┘           │
-              │         │                  │                     │
-              │  ┌──────▼──────────────────▼────────┐           │
-              │  │          vote-api                 │           │
-              │  │       (Spring Boot)               │           │
-              │  └──────────────┬────────────────────┘           │
-              └─────────────────┼────────────────────────────────┘
-                                │
-                   ┌────────────▼────────────┐
-                   │   Amazon RDS PostgreSQL  │
-                   │     (private subnet)     │
-                   └─────────────────────────┘
+                   GitHub Actions ── images ──► Amazon ECR
+                         │ approved deploy
+                         ▼
+  Browser ── HTTPS ──► ALB
+                         │
+        ┌────────────────▼──────────── Amazon EKS ───┐
+        │              vote-ui (Next.js)             │
+        │              │                 │           │
+        │              ▼                 ▼           │
+        │     vote-api (Spring Boot)  results-api    │
+        │              │               (FastAPI)     │
+        └──────────────┼─────────────────┼───────────┘
+                       ▼                 ▼
+                Amazon RDS PostgreSQL (database subnets)
 ```
+
+The browser talks only to vote-ui. Its server forwards `/api/polls` to vote-api and `/api/results` to results-api.
 
 ---
 
@@ -74,7 +70,7 @@ The Architecture and Tech Stack sections below describe the target design.
 | Orchestration | Kubernetes (AWS EKS) |
 | Infrastructure | Terraform |
 | CI/CD | GitHub Actions |
-| Observability | Prometheus + Grafana |
+| Observability | Prometheus + Grafana (planned) |
 
 ---
 
@@ -85,10 +81,10 @@ quickballot-app/
 ├── vote-ui/          # Next.js frontend
 ├── vote-api/         # Spring Boot vote ingestion API
 ├── results-api/      # FastAPI results aggregation service
-├── terraform/        # IaC: bootstrap (state), main (network, ECR), dns
-├── k8s/              # Kubernetes manifests per service
+├── terraform/        # IaC: bootstrap (state), main (network, ECR, EKS, RDS), dns, ci (roles)
+├── k8s/              # Kubernetes manifests, Ingress and migration Job
 ├── scripts/          # Provisioning and ops scripts
-├── .github/          # CI workflows
+├── .github/          # CI, release and deploy workflows
 └── docs/             # Infrastructure setup and network design notes
 ```
 
@@ -96,7 +92,7 @@ quickballot-app/
 
 ## Development Environment
 
-Phase 1 runs on a local Ubuntu Server 24.04 VM hosted on a Proxmox hypervisor. The VM is provisioned via an idempotent setup script and accessed via VS Code Remote SSH — mirroring the workflow of a remote EC2 instance without AWS spend at this stage.
+Development runs on a local Ubuntu Server 24.04 VM hosted on a Proxmox hypervisor. The VM is provisioned via an idempotent setup script and accessed via VS Code Remote SSH.
 
 See [docs/infrastructure-setup.md](docs/infrastructure-setup.md) for the full environment spec and setup steps.
 
@@ -116,6 +112,7 @@ See [docs/infrastructure-setup.md](docs/infrastructure-setup.md) for the full en
 ```bash
 git clone https://github.com/Stanleyobazee/quickballot-app.git
 cd quickballot-app
+cp .env.example .env    # then set DB_PASSWORD
 docker compose up --build
 ```
 
@@ -126,38 +123,77 @@ Services:
 | vote-ui | 3000 |
 | vote-api | 8080 |
 | results-api | 8000 |
-| PostgreSQL | 5432 |
+
+PostgreSQL is reachable only inside the Compose network.
 
 ---
 
 ## CI/CD Pipeline
 
-**Implemented:** the terraform-checks workflow runs on every pull request: format check, terraform validate for each stack, tflint and a Trivy misconfiguration scan.
+| Workflow | Runs on | What it does |
+|----------|---------|--------------|
+| `terraform-checks` | every pull request, or manually | Format check, validate for all four stacks, tflint and a Trivy misconfiguration scan (HIGH and CRITICAL). |
+| `terraform-plan` | pull requests that change `terraform/` or the workflow | Plans all four stacks with the plan role. It never applies. It passes no values for the optional switches, so they take their defaults (off). |
+| `app-ci` | pull requests into `main` that change a service or the workflow | For all three services: language checks, an image build and image scans. vote-api runs `mvnw verify` against a temporary PostgreSQL. vote-ui is linted and built. results-api has no tests, so it gets a syntax and import check. Nothing is pushed. |
+| `release` | pushes to `main` that change a service or the workflow, or manually | Builds the changed services, runs the scan gate and pushes to ECR. A manual run builds all three. A change to the workflow file alone builds nothing. |
+| `deploy` | manually | Releases image tags to the running cluster with a blue-green switch, after approval. |
 
-**Planned:** one workflow per service:
+### Image scans
 
-1. **Test** — unit and API-level tests
-2. **Build** — Docker image (multi-stage, non-root)
-3. **Push** — image to Amazon ECR
+- **Gate:** fixable HIGH and CRITICAL findings in OS packages fail the job. `release` runs the gate before it gets AWS credentials. Accepted findings are listed in `.trivyignore.yaml` with an expiry date.
+- **Library report:** `app-ci` also prints fixable HIGH and CRITICAL library findings. They do not fail the job. `release` does not run this report.
 
-### Blue-green deployment
+### Image tags
 
-Each service has a `blue` and a `green` Deployment. The Service named after it selects the live colour, and the Ingress keeps pointing at that Service. At first bring-up blue runs two pods and green none. The manually triggered deploy workflow (approval through the `production` environment) takes the idle colour of each requested service, sets the new image, scales it to two pods and points `<service>-preview` at it for a health check through a port-forward. Only when every requested service passes does it switch the Service selectors, then it tests `/api/health` and `/api/polls` on the public URL. A failure before the switch scales the idle colour to zero; a failure after it switches the selectors back and leaves the new pods running. The previous colour is not scaled down, so it is the immediate rollback target until the next release reuses it.
+`release` tags each image with the first 12 characters of the commit SHA. It pushes no `latest` tag. ECR tags are immutable. If the tag already exists, the push is skipped.
 
-The services are switched one after another, not atomically, so old and new versions can serve together for a short time and API and database changes must stay backward compatible. `scripts/deploy-k8s.sh` applies all manifests only on first bring-up; afterwards it re-applies just the Ingress, so other manifest changes need a deliberate, separate apply.
+### Deployment
+
+The `deploy` workflow takes an optional tag for each service and needs at least one. It uses the `production` environment. That environment has a required reviewer. The environment and its protection rule exist only in the GitHub settings, not in this repository.
+
+Each service has a `blue` and a `green` Deployment. The Service named after the service selects the live colour, and the Ingress keeps pointing at the same Service names. At first bring-up blue runs two pods and green runs none. The other colour is called idle. A `<service>-preview` Service is used to reach it.
+
+After approval, the workflow checks that the cluster is running and that the tags exist. It adds the runner address to the cluster endpoint allow-list. A service with a blank tag is left as it is. So is a service whose live colour already runs the tag. For each remaining service:
+
+1. It sets the image on the idle Deployment, scales it to two pods and waits for the rollout.
+2. It points the preview Service at the idle colour and checks the health path through a port-forward: `/api/health` (vote-ui), `/actuator/health` (vote-api) or `/health` (results-api). The port-forward reaches one pod.
+
+Traffic moves only after all of these checks pass. The workflow changes the Service selectors, backends first and vote-ui last. It waits 30 seconds. Then `/api/health` and `/api/polls` on the public URL must both return 200 three times in a row.
+
+- **Failure or cancellation before the switch:** traffic does not move. The idle Deployments that the run changed are scaled to zero.
+- **Failure or cancellation after the switch:** the workflow switches the selectors back automatically. The new pods keep running for inspection.
+
+After a successful release, the old colour keeps running as the rollback target until the next release reuses it. That next release replaces its image. If it then fails before the switch, the idle colour is scaled to zero, so the earlier rollback target is no longer running.
+
+A final step restores the allow-list.
+
+It does not apply manifests, run the migration or change Secrets. `scripts/deploy-k8s.sh` does that.
+
+### AWS roles
+
+All three roles are defined in `terraform/ci` and use GitHub OIDC. Each trust policy matches the numeric owner and repository IDs.
+
+| Role | Who can assume it | What it may do |
+|------|-------------------|----------------|
+| `quickballot-ci-plan` | pull request runs | Read the infrastructure that the stacks manage, including IAM. Read the state bucket and all state files. Write and delete only state lock files. |
+| `quickballot-ci-push` | runs on `main` | Log in to ECR. Push and read images in the three application repositories, and start and read their scans. |
+| `quickballot-ci-deploy` | jobs in the `production` environment | Describe the cluster, update its configuration and follow the update. Describe images in the three repositories. In the cluster, `AmazonEKSEditPolicy` in the `quickballot` namespace only. |
 
 ---
 
 ## Infrastructure (Terraform)
 
-AWS resources are defined in `terraform/`, split into three stacks with separate state:
+AWS resources are defined in `terraform/`, split into four stacks with separate state:
 
 | Stack | Contents | Status |
 |-------|----------|--------|
 | `bootstrap` | S3 state bucket | Implemented |
-| `main` | VPC, public/private/database subnets across three AZs, optional NAT gateway, S3 gateway endpoint, ECR repositories | Implemented |
+| `main` | VPC, public/private/database subnets across three AZs, S3 gateway endpoint, ECR repositories | Implemented |
+| `main`, switchable | NAT gateway (`enable_nat_gateway`); RDS PostgreSQL (`enable_database`); EKS cluster, managed node group, add-ons, access entries, and the load balancer controller's IAM role and Pod Identity association (`enable_eks`) | Implemented, off by default |
 | `dns` | Route 53 zone for the delegated subdomain and wildcard ACM certificate | Implemented |
-| (not yet created) | EKS with managed node groups, RDS PostgreSQL in private subnets, least-privilege IAM with GitHub OIDC for CI and IRSA for pods | Planned |
+| `ci` | GitHub OIDC provider and the plan, push and deploy roles | Implemented |
+
+The AWS Load Balancer Controller itself is installed by `scripts/deploy-k8s.sh` with Helm. CI never runs `terraform apply`; applies are run by hand.
 
 Remote state lives in S3 and uses S3 native locking (`use_lockfile`); there is no DynamoDB table.
 
@@ -169,7 +205,7 @@ The state bucket name is not in the code. Copy `terraform/backend.hcl.example` t
 terraform init -backend-config=../backend.hcl
 ```
 
-Add `-reconfigure` if the stack was initialised before. The `dns` stack also needs `terraform.tfvars` copied from `terraform.tfvars.example`.
+Add `-reconfigure` if the stack was initialised before. The `dns` and `ci` stacks also need `terraform.tfvars` copied from `terraform.tfvars.example`. Enabling EKS needs `eks_admin_role_arn` and `eks_public_access_cidrs`, and `enable_nat_gateway = true`. Apply `ci` before enabling EKS, because the cluster creates an access entry for the deploy role.
 
 Running `init` without the file makes Terraform prompt for a bucket, and entering a different name points at a different, possibly empty, state.
 
@@ -185,7 +221,7 @@ Running `init` without the file makes Terraform prompt for a bucket, and enterin
 
 ## Decisions & Trade-offs
 
-- **Cost-controlled, short-lived environment:** expensive resources (NAT gateway today, EKS and RDS later) exist only while needed and are destroyed afterwards. The NAT gateway sits behind `enable_nat_gateway`, off by default.
+- **Cost-controlled, short-lived environment:** the NAT gateway, EKS and RDS exist only while needed and are destroyed afterwards. Each sits behind a switch (`enable_nat_gateway`, `enable_eks`, `enable_database`) that is off by default.
 - **One NAT gateway instead of one per AZ:** lower hourly cost, but private subnets lose outbound access if its AZ fails. `single_nat_gateway = false` gives one per AZ.
 - **State bucket encryption:** SSE-S3 rather than a customer-managed KMS key, so there is no key cost or key policy to manage. A KMS key adds key-policy control and an audit trail, and is the upgrade for a long-lived environment or if state ever holds secrets. The scanner exception is recorded in `.trivyignore.yaml`.
 - **State locking:** S3 native locking instead of a DynamoDB table, one resource less to run and pay for.
@@ -197,15 +233,21 @@ Running `init` without the file makes Terraform prompt for a bucket, and enterin
 - **EKS logging:** control plane logs (api, audit, authenticator) go to a log group managed in Terraform with 7-day retention, to bound storage cost.
 - **EKS scanner exceptions:** Trivy findings AWS-0039, AWS-0040 and AWS-0041 are suppressed for `eks.tf` only, with the reasons recorded in `.trivyignore.yaml`. AWS-0039 (no customer-managed key for secrets): EKS envelope-encrypts all Kubernetes API data by default with an AWS-owned key (Kubernetes 1.28 and later), and a customer-managed key is the upgrade for a long-lived environment. AWS-0040 and AWS-0041 (public endpoint): the API endpoint must be reachable from the operator's workstation, which is outside the VPC. Public access is limited to explicit CIDR ranges and `0.0.0.0/0` is rejected. A private-only endpoint would need a VPN or bastion host.
 - **Load balancer controller:** the AWS Load Balancer Controller gets its AWS permissions through EKS Pod Identity (`pods.eks.amazonaws.com` trust and an `aws_eks_pod_identity_association`) instead of IRSA, so no OIDC trust conditions or service account annotations are needed. Its IAM policy is the project's official `iam_policy.json`, vendored unchanged in `terraform/main/policies/` and pinned to controller v3.6.3 together with the Helm chart version in `scripts/deploy-k8s.sh`, so a change in the upstream policy is a reviewed update and not a surprise.
-- **Secrets handling:** `scripts/deploy-k8s.sh` creates the `db-config` ConfigMap and the `db-credentials` Secret at deploy time from the RDS-managed secret in Secrets Manager. Nothing is stored in Git, and the password is passed to `kubectl` through a process substitution, not on a command line. The Kubernetes Secret is a copy of the Secrets Manager value, refreshed on each deploy and not on rotation. External Secrets Operator is the production alternative, syncing the secret continuously.
+- **Secrets handling:** `scripts/deploy-k8s.sh` creates the `db-config` ConfigMap and the `db-credentials` Secret at deploy time from the RDS-managed secret in Secrets Manager. Nothing is stored in Git, and the password is passed to `kubectl` through a process substitution, not on a command line. The Kubernetes Secret is a copy of the Secrets Manager value. It is refreshed when the script runs, not on rotation. External Secrets Operator is the production alternative, syncing the secret continuously.
 - **HTTPS:** TLS is terminated at the ALB with an ACM certificate (apex and wildcard) issued and DNS-validated by the `dns` stack. The Ingress redirects HTTP to HTTPS and uses the `ELBSecurityPolicy-TLS13-1-2-2021-06` policy. The certificate ARN is read from Terraform at deploy time and substituted into the manifest, so it is not stored in Git. Traffic inside the cluster is plain HTTP behind the load balancer.
 - **DNS record:** the alias record at the zone apex is created by `scripts/dns-record.sh` and not by Terraform, because the ALB belongs to the AWS Load Balancer Controller and does not exist in Terraform state. ExternalDNS is the alternative: it would manage the record from the Ingress continuously, at the cost of another controller and its IAM permissions.
 - **Teardown order:** `scripts/teardown-k8s.sh` removes the DNS record and the Ingress first and waits until the ALB and the controller's security groups are gone, and only then is Terraform run to switch the environment off. A load balancer created by the controller is not in Terraform state, so an orphaned one keeps network interfaces and security groups in the VPC and blocks its deletion. The script prints the Terraform commands and never applies them.
+- **One environment, no staging:** there is only `production`, to avoid the cost of a second cluster and database. Changes are checked in pull requests, but they are not tried in a staging cluster before deployment.
+- **Temporary endpoint allow-list during deploys:** the cluster's public endpoint accepts only listed CIDRs, and a GitHub-hosted runner has no fixed address. The `deploy` workflow adds the runner's `/32` and restores the saved list at the end, also after a failure or cancellation. If the runner is lost before that step, check the list by hand. A Terraform apply or another change made during a deploy can be overwritten by the restore. `eks:UpdateClusterConfig` also permits other cluster configuration changes, so the protected environment is the main control. A self-hosted runner inside the VPC would avoid this.
+- **Deploy role permissions in the cluster:** the role has `AmazonEKSEditPolicy`, limited to the `quickballot` namespace. This is broader than a deployment needs. It can read Secrets in that namespace, including `db-credentials`. A custom Kubernetes Role would narrow it.
+- **Library findings do not gate yet:** CI reports them without failing, because current dependency versions have known fixable findings. The report becomes a gate after the upgrades. Until then, an image with these findings can be released and deployed.
+- **Blue-green switching is not atomic:** the Services are switched one after another, backends before the UI. There can be a brief window of 5xx errors at the vote-ui switch, because the ALB needs time to move its targets. Old and new versions can also serve together for a short time, so database and API changes must be backward compatible.
+- **Manifests are applied at first bring-up:** `scripts/deploy-k8s.sh` applies the full set only when no app Deployments exist, so a re-run never resets the deployed tags or colours. When all blue and green Deployments exist, it re-applies only the Ingress. If only some exist, or the old single Deployments are present, it stops. Other manifest changes therefore need a separate, planned apply.
 - **Vote integrity:** the voter token is created and stored in the browser, and a database uniqueness constraint rejects repeat submissions for the same token. This is friction against accidental duplicates, not verified one-person-one-vote, because clearing the token allows another vote. A stronger guarantee would need a voter identity or eligibility mechanism.
 
 ### Container image findings
 
-Images are scanned with ECR basic scanning on push and rebuilt with `--pull`, so base-image patches are picked up. A finding with a fix available is fixed. A finding without a fix, or one that does not apply to how the image is used, is recorded here with the reason and a trigger for re-checking. ECR tags are immutable, so every rebuild gets a new tag (version plus commit hash). The ECR scan covers OS packages only, while CI also reports library findings from Trivy.
+Images are scanned with ECR basic scanning on push and rebuilt with `--pull`, so base-image patches are picked up. A finding with a fix available is fixed. A finding without a fix, or one that does not apply to how the image is used, is recorded here with the reason and a trigger for re-checking. ECR tags are immutable, so every rebuild gets a new tag. The `release` workflow uses the commit hash. The ECR scan covers OS packages only, while CI also reports library findings from Trivy.
 
 | Recorded | Image | Finding | Reason | Re-check when |
 |---|---|---|---|---|
@@ -231,4 +273,4 @@ CI reports fixable HIGH and CRITICAL library findings from Trivy without failing
 
 ## Licence
 
-MIT — see [LICENSE](LICENSE) for details.
+MIT, see [LICENSE](LICENSE).
