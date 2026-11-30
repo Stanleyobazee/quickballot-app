@@ -1,18 +1,18 @@
 apiVersion: apps/v1
 kind: Deployment
 metadata:
-  name: vote-api
+  name: results-api
   labels:
-    app.kubernetes.io/name: vote-api
+    app.kubernetes.io/name: results-api
 spec:
   replicas: 2
   selector:
     matchLabels:
-      app.kubernetes.io/name: vote-api
+      app.kubernetes.io/name: results-api
   template:
     metadata:
       labels:
-        app.kubernetes.io/name: vote-api
+        app.kubernetes.io/name: results-api
         app.kubernetes.io/part-of: quickballot
     spec:
       automountServiceAccountToken: false
@@ -28,13 +28,13 @@ spec:
           whenUnsatisfiable: ScheduleAnyway
           labelSelector:
             matchLabels:
-              app.kubernetes.io/name: vote-api
+              app.kubernetes.io/name: results-api
       containers:
-        - name: vote-api
-          image: ${ECR_REGISTRY}/quickballot/vote-api:0.1.1
+        - name: results-api
+          image: ${ECR_REGISTRY}/quickballot/results-api:0.1.1
           ports:
             - name: http
-              containerPort: 8080
+              containerPort: 8000
           env:
             - name: DB_HOST
               valueFrom:
@@ -61,62 +61,42 @@ spec:
                 secretKeyRef:
                   name: db-credentials
                   key: DB_PASSWORD
-            # Heap capped well below the container limit for metaspace and threads.
-            - name: JAVA_TOOL_OPTIONS
-              value: "-XX:MaxRAMPercentage=60.0"
-            # Enables the /actuator/health/liveness and /readiness groups.
-            - name: MANAGEMENT_ENDPOINT_HEALTH_PROBES_ENABLED
-              value: "true"
+            # The root filesystem is read-only; skip writing bytecode.
+            - name: PYTHONDONTWRITEBYTECODE
+              value: "1"
           resources:
             requests:
-              cpu: 200m
-              memory: 512Mi
+              cpu: 100m
+              memory: 128Mi
             limits:
-              cpu: "1"
-              memory: 768Mi
+              cpu: 500m
+              memory: 256Mi
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
             capabilities:
               drop: ["ALL"]
-          # Liveness does not check the database, so a database outage does not restart pods.
           startupProbe:
             httpGet:
-              path: /actuator/health/liveness
+              path: /health
               port: http
-            periodSeconds: 10
-            failureThreshold: 18
+            periodSeconds: 5
+            failureThreshold: 12
           livenessProbe:
             httpGet:
-              path: /actuator/health/liveness
+              path: /health
               port: http
             periodSeconds: 15
-            timeoutSeconds: 5
-          # Full health, including the database connection.
+            timeoutSeconds: 3
           readinessProbe:
             httpGet:
-              path: /actuator/health
+              path: /health
               port: http
             periodSeconds: 10
-            timeoutSeconds: 5
+            timeoutSeconds: 3
           volumeMounts:
             - name: tmp
               mountPath: /tmp
       volumes:
         - name: tmp
           emptyDir: {}
----
-apiVersion: v1
-kind: Service
-metadata:
-  name: vote-api
-  labels:
-    app.kubernetes.io/name: vote-api
-spec:
-  type: ClusterIP
-  selector:
-    app.kubernetes.io/name: vote-api
-  ports:
-    - name: http
-      port: 8080
-      targetPort: http

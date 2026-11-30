@@ -1,0 +1,22 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+resources:
+  - ../workloads
+
+nameSuffix: -green
+
+# The colour is part of the selectors, so the two colours never share pods.
+labels:
+  - pairs:
+      color: green
+    includeSelectors: true
+
+# Green starts idle.
+replicas:
+  - name: vote-api
+    count: 0
+  - name: results-api
+    count: 0
+  - name: vote-ui
+    count: 0

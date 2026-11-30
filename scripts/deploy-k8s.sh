@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # scripts/deploy-k8s.sh
-# Deploys QuickBallot to the current kubectl context. Safe to run repeatedly.
+# Deploys QuickBallot to the current kubectl context. Safe to run repeatedly:
+# once the blue and green Deployments exist, only the Ingress is re-applied, so
+# the live colour, images and replicas set by the deploy workflow are kept.
 #
 # Requires: aws, kubectl, helm, terraform, envsubst, jq; terraform/main initialised
 # (terraform init -backend-config=../backend.hcl), terraform/dns applied; enable_database
@@ -94,13 +96,42 @@ helm upgrade --install aws-load-balancer-controller eks/aws-load-balancer-contro
 kubectl -n kube-system rollout status deployment/aws-load-balancer-controller --timeout=300s
 
 echo "==> Applying application manifests"
-# envsubst needs the literal variable name, so the single quotes are intended.
-# shellcheck disable=SC2016
-kubectl kustomize "$ROOT/k8s/" | envsubst '$ECR_REGISTRY $ACM_CERTIFICATE_ARN' | kubectl apply -f -
+SERVICES=(vote-api results-api vote-ui)
 
-echo "==> Waiting for rollouts"
-for deployment in vote-api results-api vote-ui; do
-  kubectl -n "$NAMESPACE" rollout status "deployment/$deployment" --timeout=300s
+render() {
+  # envsubst needs the literal variable names, so the single quotes are intended.
+  # shellcheck disable=SC2016
+  kubectl kustomize "$ROOT/k8s/" | envsubst '$ECR_REGISTRY $ACM_CERTIFICATE_ARN'
+}
+
+existing="$(kubectl -n "$NAMESPACE" get deployments -o name)"
+present=0
+for service in "${SERVICES[@]}"; do
+  if grep -qx "deployment.apps/$service" <<<"$existing"; then
+    echo "Error: deployment/$service uses the single-Deployment layout. Applying now would move its Service to pods that do not exist yet; remove the old Deployments in a planned window first." >&2
+    exit 1
+  fi
+  for color in blue green; do
+    if grep -qx "deployment.apps/$service-$color" <<<"$existing"; then
+      present=$((present + 1))
+    fi
+  done
+done
+
+if [ "$present" -eq 0 ]; then
+  render | kubectl apply -f -
+elif [ "$present" -eq $((${#SERVICES[@]} * 2)) ]; then
+  echo "The application is already deployed; applying only the Ingress."
+  render | kubectl apply -f - -l app.kubernetes.io/name=quickballot
+else
+  echo "Error: only some of the blue and green Deployments exist. Inspect namespace $NAMESPACE before continuing." >&2
+  exit 1
+fi
+
+echo "==> Waiting for rollouts of the live colour"
+for service in "${SERVICES[@]}"; do
+  color="$(kubectl -n "$NAMESPACE" get "service/$service" -o jsonpath='{.spec.selector.color}')"
+  kubectl -n "$NAMESPACE" rollout status "deployment/$service-$color" --timeout=300s
 done
 
 echo "==> Publishing the DNS record"

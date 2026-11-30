@@ -1,0 +1,13 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+resources:
+  - ../workloads
+
+nameSuffix: -blue
+
+# The colour is part of the selectors, so the two colours never share pods.
+labels:
+  - pairs:
+      color: blue
+    includeSelectors: true

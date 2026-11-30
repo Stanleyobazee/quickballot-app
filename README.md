@@ -20,13 +20,13 @@ A polyglot microservices voting application built with a three-tier architecture
 - Route 53 delegated zone and ACM certificate
 - Optional EKS cluster and RDS PostgreSQL, each behind a Terraform switch that is off by default
 - Kubernetes manifests, a database migration Job and an ALB Ingress with HTTPS
+- Blue-green releases: a blue and a green Deployment for each service, tested through preview Services before traffic moves
 - Scripts for bring-up, the DNS record and teardown, including installation of the AWS Load Balancer Controller
 - GitHub Actions workflows for Terraform checks and plans, application CI, image release and manual deployment
 - Three GitHub OIDC roles for CI (plan, push, deploy). The workflows use no stored AWS access keys
 
 **Planned**
 
-- Blue-green deployments
 - Monitoring with Prometheus, Grafana and Alertmanager
 - API-level tests and versioned database migrations
 - Dependency upgrades, after which library findings gate CI
@@ -136,7 +136,7 @@ PostgreSQL is reachable only inside the Compose network.
 | `terraform-plan` | pull requests that change `terraform/` or the workflow | Plans all four stacks with the plan role. It never applies. It passes no values for the optional switches, so they take their defaults (off). |
 | `app-ci` | pull requests into `main` that change a service or the workflow | For all three services: language checks, an image build and image scans. vote-api runs `mvnw verify` against a temporary PostgreSQL. vote-ui is linted and built. results-api has no tests, so it gets a syntax and import check. Nothing is pushed. |
 | `release` | pushes to `main` that change a service or the workflow, or manually | Builds the changed services, runs the scan gate and pushes to ECR. A manual run builds all three. A change to the workflow file alone builds nothing. |
-| `deploy` | manually | Updates image tags on the running cluster after approval. |
+| `deploy` | manually | Releases image tags to the running cluster with a blue-green switch, after approval. |
 
 ### Image scans
 
@@ -151,7 +151,21 @@ PostgreSQL is reachable only inside the Compose network.
 
 The `deploy` workflow takes an optional tag for each service and needs at least one. It uses the `production` environment. That environment has a required reviewer. The environment and its protection rule exist only in the GitHub settings, not in this repository.
 
-After approval, the workflow checks that the cluster is running and that the tags exist. It adds the runner address to the cluster endpoint allow-list. It sets the new images, waits for the rollouts and checks `/api/health` on the public URL. If a rollout or that check fails, it rolls back the Deployments it changed. A final step restores the allow-list.
+Each service has a `blue` and a `green` Deployment. The Service named after the service selects the live colour, and the Ingress keeps pointing at the same Service names. At first bring-up blue runs two pods and green runs none. The other colour is called idle. A `<service>-preview` Service is used to reach it.
+
+After approval, the workflow checks that the cluster is running and that the tags exist. It adds the runner address to the cluster endpoint allow-list. A service with a blank tag is left as it is. So is a service whose live colour already runs the tag. For each remaining service:
+
+1. It sets the image on the idle Deployment, scales it to two pods and waits for the rollout.
+2. It points the preview Service at the idle colour and checks the health path through a port-forward: `/api/health` (vote-ui), `/actuator/health` (vote-api) or `/health` (results-api). The port-forward reaches one pod.
+
+Traffic moves only after all of these checks pass. The workflow changes the Service selectors, backends first and vote-ui last. It waits 30 seconds. Then `/api/health` and `/api/polls` on the public URL must both return 200 three times in a row.
+
+- **Failure or cancellation before the switch:** traffic does not move. The idle Deployments that the run changed are scaled to zero.
+- **Failure or cancellation after the switch:** the workflow switches the selectors back automatically. The new pods keep running for inspection.
+
+After a successful release, the old colour keeps running as the rollback target until the next release reuses it. That next release replaces its image. If it then fails before the switch, the idle colour is scaled to zero, so the earlier rollback target is no longer running.
+
+A final step restores the allow-list.
 
 It does not apply manifests, run the migration or change Secrets. `scripts/deploy-k8s.sh` does that.
 
@@ -227,7 +241,8 @@ Running `init` without the file makes Terraform prompt for a bucket, and enterin
 - **Temporary endpoint allow-list during deploys:** the cluster's public endpoint accepts only listed CIDRs, and a GitHub-hosted runner has no fixed address. The `deploy` workflow adds the runner's `/32` and restores the saved list at the end, also after a failure or cancellation. If the runner is lost before that step, check the list by hand. A Terraform apply or another change made during a deploy can be overwritten by the restore. `eks:UpdateClusterConfig` also permits other cluster configuration changes, so the protected environment is the main control. A self-hosted runner inside the VPC would avoid this.
 - **Deploy role permissions in the cluster:** the role has `AmazonEKSEditPolicy`, limited to the `quickballot` namespace. This is broader than a deployment needs. It can read Secrets in that namespace, including `db-credentials`. A custom Kubernetes Role would narrow it.
 - **Library findings do not gate yet:** CI reports them without failing, because current dependency versions have known fixable findings. The report becomes a gate after the upgrades. Until then, an image with these findings can be released and deployed.
-- **Manifests and deployed tags:** `scripts/deploy-k8s.sh` applies all application manifests on every run. A re-run on a live cluster therefore sets the images back to the tags in the manifests, replacing tags set by the `deploy` workflow.
+- **Blue-green switching is not atomic:** the Services are switched one after another, backends before the UI. There can be a brief window of 5xx errors at the vote-ui switch, because the ALB needs time to move its targets. Old and new versions can also serve together for a short time, so database and API changes must be backward compatible.
+- **Manifests are applied at first bring-up:** `scripts/deploy-k8s.sh` applies the full set only when no app Deployments exist, so a re-run never resets the deployed tags or colours. When all blue and green Deployments exist, it re-applies only the Ingress. If only some exist, or the old single Deployments are present, it stops. Other manifest changes therefore need a separate, planned apply.
 - **Vote integrity:** the voter token is created and stored in the browser, and a database uniqueness constraint rejects repeat submissions for the same token. This is friction against accidental duplicates, not verified one-person-one-vote, because clearing the token allows another vote. A stronger guarantee would need a voter identity or eligibility mechanism.
 
 ### Container image findings
