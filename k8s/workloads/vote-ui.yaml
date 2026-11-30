@@ -80,18 +80,3 @@ spec:
           emptyDir: {}
         - name: next-cache
           emptyDir: {}
----
-apiVersion: v1
-kind: Service
-metadata:
-  name: vote-ui
-  labels:
-    app.kubernetes.io/name: vote-ui
-spec:
-  type: ClusterIP
-  selector:
-    app.kubernetes.io/name: vote-ui
-  ports:
-    - name: http
-      port: 3000
-      targetPort: http
