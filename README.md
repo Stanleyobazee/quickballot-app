@@ -139,7 +139,12 @@ Services:
 1. **Test** — unit and API-level tests
 2. **Build** — Docker image (multi-stage, non-root)
 3. **Push** — image to Amazon ECR
-4. **Deploy** — blue-green release on EKS
+
+### Blue-green deployment
+
+Each service has a `blue` and a `green` Deployment. The Service named after it selects the live colour, and the Ingress keeps pointing at that Service. At first bring-up blue runs two pods and green none. The manually triggered deploy workflow (approval through the `production` environment) takes the idle colour of each requested service, sets the new image, scales it to two pods and points `<service>-preview` at it for a health check through a port-forward. Only when every requested service passes does it switch the Service selectors, then it tests `/api/health` and `/api/polls` on the public URL. A failure before the switch scales the idle colour to zero; a failure after it switches the selectors back and leaves the new pods running. The previous colour is not scaled down, so it is the immediate rollback target until the next release reuses it.
+
+The services are switched one after another, not atomically, so old and new versions can serve together for a short time and API and database changes must stay backward compatible. `scripts/deploy-k8s.sh` applies all manifests only on first bring-up; afterwards it re-applies just the Ingress, so other manifest changes need a deliberate, separate apply.
 
 ---
 
