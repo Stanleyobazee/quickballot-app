@@ -1,8 +1,10 @@
 name: deploy
 
-# Updates the container images of the three Deployments in the cluster. It does
-# not apply manifests, create the namespace or touch secrets or the migration
-# Job; scripts/deploy-k8s.sh does that.
+# Blue-green release of new image tags. Each requested service is deployed to
+# its idle colour, tested through its preview Service and then receives traffic
+# by a Service selector change. The previous colour keeps running. The workflow
+# does not apply manifests, create the namespace or touch secrets or the
+# migration Job; scripts/deploy-k8s.sh does that.
 on:
   workflow_dispatch:
     inputs:
@@ -40,6 +42,7 @@ jobs:
       CLUSTER_NAME: quickballot-eks
       NAMESPACE: quickballot
       APP_URL: https://vote.cloud-itgen.de
+      REPLICAS: "2"
     steps:
       - name: Validate inputs
         env:
@@ -155,68 +158,162 @@ jobs:
           wait_update "$update_id"
 
       - name: Configure kubectl
+        id: kubeconfig
         run: aws eks update-kubeconfig --name "$CLUSTER_NAME" --region "$AWS_REGION"
 
-      - name: Set images
-        id: set
+      # The live colour is whatever the Service selects. Writes one line per
+      # service to deploy: <service> <tag> <active> <idle>.
+      - name: Determine colours
         run: |
           account="$(aws sts get-caller-identity --query Account --output text)"
-          registry="$account.dkr.ecr.$AWS_REGION.amazonaws.com"
-          : > "$RUNNER_TEMP/changed.txt"
+          echo "REGISTRY=$account.dkr.ecr.$AWS_REGION.amazonaws.com" >> "$GITHUB_ENV"
+          plan="$RUNNER_TEMP/plan.txt"
+          : > "$plan"
           while read -r service tag; do
-            image="$registry/quickballot/$service:$tag"
-            current="$(kubectl -n "$NAMESPACE" get "deployment/$service" -o json \
+            active="$(kubectl -n "$NAMESPACE" get "service/$service" -o jsonpath='{.spec.selector.color}')"
+            case "$active" in
+              blue) idle=green ;;
+              green) idle=blue ;;
+              *)
+                echo "::error::Service $service does not select a colour. Is the blue-green layout deployed?"
+                exit 1
+                ;;
+            esac
+            image="$(kubectl -n "$NAMESPACE" get "deployment/$service-$active" -o json \
               | jq -r --arg c "$service" '.spec.template.spec.containers[] | select(.name == $c) | .image')"
-            if [ "$current" = "$image" ]; then
-              echo "$service is already at $tag."
+            if [ "${image##*:}" = "$tag" ]; then
+              echo "$service already runs $tag on $active; skipping."
               continue
             fi
-            kubectl -n "$NAMESPACE" set image "deployment/$service" "$service=$image"
-            echo "$service" >> "$RUNNER_TEMP/changed.txt"
+            echo "$service: live $active, deploying to $idle."
+            echo "$service $tag $active $idle" >> "$plan"
           done < "$RUNNER_TEMP/requested.txt"
 
-      - name: Wait for rollouts
-        id: rollout
+      - name: Deploy to the idle colour
+        id: idle
         run: |
-          while read -r service _; do
-            kubectl -n "$NAMESPACE" rollout status "deployment/$service" --timeout=300s
-          done < "$RUNNER_TEMP/requested.txt"
+          : > "$RUNNER_TEMP/touched.txt"
+          while read -r service tag _ idle; do
+            # Recorded first so that a partial change is also cleaned up.
+            echo "$service-$idle" >> "$RUNNER_TEMP/touched.txt"
+            kubectl -n "$NAMESPACE" set image "deployment/$service-$idle" \
+              "$service=$REGISTRY/quickballot/$service:$tag"
+            kubectl -n "$NAMESPACE" scale "deployment/$service-$idle" --replicas="$REPLICAS"
+          done < "$RUNNER_TEMP/plan.txt"
+          while read -r deployment; do
+            kubectl -n "$NAMESPACE" rollout status "deployment/$deployment" --timeout=300s
+          done < "$RUNNER_TEMP/touched.txt"
 
+      # The preview Service is pointed at the idle colour, which alternates
+      # between releases. A port-forward reaches one of its pods; the others
+      # are covered by their readiness probes.
+      - name: Test the idle colour through the preview Services
+        id: preview
+        run: |
+          pid=""
+          trap '[ -z "$pid" ] || kill "$pid" 2>/dev/null || true' EXIT
+          while read -r service _ _ idle; do
+            case "$service" in
+              vote-ui) path=/api/health local_port=13000 ;;
+              vote-api) path=/actuator/health local_port=18080 ;;
+              results-api) path=/health local_port=18000 ;;
+            esac
+            kubectl -n "$NAMESPACE" patch "service/$service-preview" \
+              -p "{\"spec\":{\"selector\":{\"color\":\"$idle\"}}}"
+            port="$(kubectl -n "$NAMESPACE" get "service/$service-preview" -o jsonpath='{.spec.ports[0].port}')"
+            kubectl -n "$NAMESPACE" port-forward "service/$service-preview" "$local_port:$port" \
+              > "$RUNNER_TEMP/port-forward.log" 2>&1 &
+            pid=$!
+            code=000
+            for _ in $(seq 1 15); do
+              sleep 2
+              code="$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 "http://127.0.0.1:$local_port$path" || true)"
+              [ "$code" = 200 ] && break
+            done
+            kill "$pid" 2>/dev/null || true
+            wait "$pid" 2>/dev/null || true
+            pid=""
+            if [ "$code" != 200 ]; then
+              echo "::error::$service ($idle) returned $code on $path."
+              cat "$RUNNER_TEMP/port-forward.log"
+              exit 1
+            fi
+            echo "$service ($idle) passed $path."
+          done < "$RUNNER_TEMP/plan.txt"
+
+      # Backends are switched before the UI.
+      - name: Switch traffic
+        id: switch
+        run: |
+          : > "$RUNNER_TEMP/switched.txt"
+          for wanted in vote-api results-api vote-ui; do
+            while read -r service _ active idle; do
+              [ "$service" = "$wanted" ] || continue
+              # Recorded first so that an interrupted patch is also reverted.
+              echo "$service $active" >> "$RUNNER_TEMP/switched.txt"
+              kubectl -n "$NAMESPACE" patch "service/$service" \
+                -p "{\"spec\":{\"selector\":{\"color\":\"$idle\"}}}"
+            done < "$RUNNER_TEMP/plan.txt"
+          done
+
+      # Several passes in a row, so that a response served while the load
+      # balancer is still updating its targets does not decide the result.
       - name: Smoke test
         id: smoke
         run: |
-          for attempt in $(seq 1 10); do
-            code="$(curl -s -o /dev/null -w '%{http_code}' --max-time 10 "$APP_URL/api/health" || true)"
-            if [ "$code" = 200 ]; then
-              echo "Health check returned 200."
-              exit 0
+          [ -s "$RUNNER_TEMP/switched.txt" ] || { echo "Nothing was switched."; exit 0; }
+          sleep 30
+          passes=0
+          for attempt in $(seq 1 20); do
+            health="$(curl -s -o /dev/null -w '%{http_code}' --max-time 10 "$APP_URL/api/health" || true)"
+            polls="$(curl -s -o /dev/null -w '%{http_code}' --max-time 10 "$APP_URL/api/polls" || true)"
+            if [ "$health" = 200 ] && [ "$polls" = 200 ]; then
+              passes=$((passes + 1))
+              [ "$passes" -ge 3 ] && { echo "Smoke test passed."; exit 0; }
+            else
+              passes=0
+              echo "Attempt $attempt: /api/health $health, /api/polls $polls."
             fi
-            echo "Attempt $attempt: status $code."
             sleep 10
           done
-          echo "::error::The health check did not return 200."
+          echo "::error::The public smoke test did not pass."
           exit 1
 
-      # Only Deployments changed by this run are rolled back.
-      - name: Roll back on failure
-        if: failure() && (steps.set.outcome == 'failure' || steps.rollout.outcome == 'failure' || steps.smoke.outcome == 'failure')
+      # After the switch: point traffic back and keep the new colour running for inspection.
+      - name: Switch traffic back
+        if: (failure() || cancelled()) && steps.switch.outcome != 'skipped'
         run: |
-          while read -r service; do
-            kubectl -n "$NAMESPACE" rollout undo "deployment/$service"
-            kubectl -n "$NAMESPACE" rollout status "deployment/$service" --timeout=300s || true
-          done < "$RUNNER_TEMP/changed.txt"
-          echo "::error::Deployment failed; the changed Deployments were rolled back."
+          result=0
+          while read -r service active; do
+            kubectl -n "$NAMESPACE" patch "service/$service" \
+              -p "{\"spec\":{\"selector\":{\"color\":\"$active\"}}}" || result=1
+          done < "$RUNNER_TEMP/switched.txt"
+          if [ "$result" -ne 0 ]; then
+            echo "::error::At least one Service could not be switched back. Check the Service selectors now."
+            exit 1
+          fi
+          echo "::warning::Traffic is back on the previous colour. The new colour is still running."
+
+      # Before the switch: traffic never moved, so only remove the new pods.
+      - name: Scale the idle colour down
+        if: (failure() || cancelled()) && steps.switch.outcome == 'skipped' && steps.idle.outcome != 'skipped'
+        run: |
+          while read -r deployment; do
+            kubectl -n "$NAMESPACE" scale "deployment/$deployment" --replicas=0
+          done < "$RUNNER_TEMP/touched.txt"
 
       - name: Summary
+        if: always() && steps.kubeconfig.outcome == 'success'
         run: |
           {
-            echo "### Deployed image tags"
-            echo "| Service | Tag |"
-            echo "|---|---|"
+            echo "### Live colours"
+            echo "| Service | Active colour | Tag |"
+            echo "|---|---|---|"
             for service in vote-ui vote-api results-api; do
-              image="$(kubectl -n "$NAMESPACE" get "deployment/$service" -o json \
+              color="$(kubectl -n "$NAMESPACE" get "service/$service" -o jsonpath='{.spec.selector.color}')"
+              image="$(kubectl -n "$NAMESPACE" get "deployment/$service-$color" -o json \
                 | jq -r --arg c "$service" '.spec.template.spec.containers[] | select(.name == $c) | .image')"
-              echo "| $service | ${image##*:} |"
+              echo "| $service | $color | ${image##*:} |"
             done
           } >> "$GITHUB_STEP_SUMMARY"
 
