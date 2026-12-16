@@ -19,6 +19,13 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends --only-upgrade libzstd1 \
     && rm -rf /var/lib/apt/lists/*
 
+# OS fixes for glibc, openssl and shadow that python:3.12-slim does not include
+# yet. Remove this step once the base image has them.
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends --only-upgrade \
+        libc6 libc-bin openssl libssl3t64 openssl-provider-legacy passwd login.defs \
+    && rm -rf /var/lib/apt/lists/*
+
 # Create non-root user
 RUN addgroup --system appgroup && adduser --system --ingroup appgroup appuser
 
