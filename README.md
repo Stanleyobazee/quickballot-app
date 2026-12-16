@@ -169,6 +169,21 @@ A final step restores the allow-list.
 
 It does not apply manifests, run the migration or change Secrets. `scripts/deploy-k8s.sh` does that.
 
+#### Rolling back
+
+The previous colour keeps running after a release. To go back, set `COLOUR` to the previous colour and patch the Service selectors: vote-api and results-api first, then vote-ui. The last two commands show the colour of each Service and the status of the public health check.
+
+```bash
+COLOUR=green    # or blue
+for service in vote-api results-api vote-ui; do
+  kubectl -n quickballot patch "service/$service" -p "{\"spec\":{\"selector\":{\"color\":\"$COLOUR\"}}}"
+done
+kubectl -n quickballot get service vote-api results-api vote-ui -o custom-columns=NAME:.metadata.name,COLOUR:.spec.selector.color
+curl -s -o /dev/null -w '%{http_code}\n' https://vote.cloud-itgen.de/api/health
+```
+
+The operator's address must be in the cluster endpoint allow-list. This procedure was tested by hand.
+
 ### AWS roles
 
 All three roles are defined in `terraform/ci` and use GitHub OIDC. Each trust policy matches the numeric owner and repository IDs.
@@ -239,9 +254,10 @@ Running `init` without the file makes Terraform prompt for a bucket, and enterin
 - **Teardown order:** `scripts/teardown-k8s.sh` removes the DNS record and the Ingress first and waits until the ALB and the controller's security groups are gone, and only then is Terraform run to switch the environment off. A load balancer created by the controller is not in Terraform state, so an orphaned one keeps network interfaces and security groups in the VPC and blocks its deletion. The script prints the Terraform commands and never applies them.
 - **One environment, no staging:** there is only `production`, to avoid the cost of a second cluster and database. Changes are checked in pull requests, but they are not tried in a staging cluster before deployment.
 - **Temporary endpoint allow-list during deploys:** the cluster's public endpoint accepts only listed CIDRs, and a GitHub-hosted runner has no fixed address. The `deploy` workflow adds the runner's `/32` and restores the saved list at the end, also after a failure or cancellation. If the runner is lost before that step, check the list by hand. A Terraform apply or another change made during a deploy can be overwritten by the restore. `eks:UpdateClusterConfig` also permits other cluster configuration changes, so the protected environment is the main control. A self-hosted runner inside the VPC would avoid this.
+- **Allow-list update can collide with another cluster update:** the `deploy` workflow does not wait for or retry an endpoint update that EKS is already processing, so a run can fail at that step. Re-running the failed job worked.
 - **Deploy role permissions in the cluster:** the role has `AmazonEKSEditPolicy`, limited to the `quickballot` namespace. This is broader than a deployment needs. It can read Secrets in that namespace, including `db-credentials`. A custom Kubernetes Role would narrow it.
 - **Library findings do not gate yet:** CI reports them without failing, because current dependency versions have known fixable findings. The report becomes a gate after the upgrades. Until then, an image with these findings can be released and deployed.
-- **Blue-green switching is not atomic:** the Services are switched one after another, backends before the UI. There can be a brief window of 5xx errors at the vote-ui switch, because the ALB needs time to move its targets. Old and new versions can also serve together for a short time, so database and API changes must be backward compatible.
+- **Blue-green switching is not atomic:** the Services are switched one after another, backends before the UI. A live test on 2026-11-30 used a request loop with one request per second. The switch from blue to green showed no failed requests. The switch back showed three failing samples within about four seconds. A manual rollback showed three failing samples in a row and one stray 503. The cause is probably the load balancer moving its targets. This was not inspected. The improvement is to select both colours first, then narrow the selector to the new colour. Old and new versions can also serve together for a short time, so database and API changes must be backward compatible.
 - **Manifests are applied at first bring-up:** `scripts/deploy-k8s.sh` applies the full set only when no app Deployments exist, so a re-run never resets the deployed tags or colours. When all blue and green Deployments exist, it re-applies only the Ingress. If only some exist, or the old single Deployments are present, it stops. Other manifest changes therefore need a separate, planned apply.
 - **Vote integrity:** the voter token is created and stored in the browser, and a database uniqueness constraint rejects repeat submissions for the same token. This is friction against accidental duplicates, not verified one-person-one-vote, because clearing the token allows another vote. A stronger guarantee would need a voter identity or eligibility mechanism.
 
