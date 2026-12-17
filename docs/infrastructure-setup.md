@@ -79,19 +79,22 @@ sudo ufw status verbose
 
 ## Setup Script — `scripts/setup-server.sh`
 
-An idempotent shell script provisions all required tooling. Running it twice produces no errors and no unintended state changes.
+An idempotent shell script provisions the VM tooling. Running it twice produces no errors and no unintended state changes.
 
 What it installs / configures:
 
 | Tool | Purpose |
 |------|---------|
-| Docker CE | Container runtime |
-| Docker Compose plugin | Local multi-service orchestration |
-| Node.js 20 (NodeSource) | vote-ui and vote-api runtimes |
-| Python 3 + pip | results-api runtime |
-| nginx | Reverse proxy / static serving |
+| curl, git, unzip, ca-certificates, gnupg, lsb-release, software-properties-common | Core utilities |
+| Docker CE (engine, CLI, containerd) with the Buildx and Compose plugins | Container builds and local multi-service orchestration. The user who runs `sudo` is added to the `docker` group |
+| Node.js 20 (NodeSource) | Node.js tooling on the VM for vote-ui. The vote-ui image uses Node.js 24 |
+| Python 3, pip and venv | Python tooling on the VM for results-api. The results-api image uses Python 3.12 |
+| nginx | Installed and enabled. The script adds no site configuration |
 | fail2ban | SSH brute-force protection |
-| 2 GB swap file | Prevents OOM on 4 GB VM during builds |
+| 2 GB swap file, with its `/etc/fstab` entry | Prevents out-of-memory failures on the 4 GB VM during builds |
+| UFW rules | Deny inbound by default, allow SSH, 80 and 443, then enable the firewall |
+
+The script does not install Java. vote-api is a Java 21 service, and its image builds and runs it on Eclipse Temurin 21. Running it outside Docker needs a separate Java 21 installation.
 
 Run:
 
@@ -156,6 +159,6 @@ Connect: **Remote Explorer → SSH → quickballot-dev**.
 ```bash
 git clone https://github.com/Stanleyobazee/quickballot-app.git
 cd quickballot-app
-git config user.name "Stanley Obazee"
-git config user.email "obazeestanley@gmail.com"
+git config user.name "<your name>"
+git config user.email "<your email>"
 ```

@@ -35,13 +35,20 @@ short-lived, so the cheaper option was chosen.
 
 RDS needs a subnet group that spans at least two zones. Keeping the database on
 its own subnets keeps the security rules simple: the database security group
-allows Postgres (5432) only from the node security group.
+allows Postgres (5432) only from the EKS cluster security group.
 
-## Security groups (planned)
+## Security groups
 
-- `sg-alb`: inbound 80 and 443 from the internet, outbound to `sg-eks-nodes`.
-- `sg-eks-nodes`: inbound from `sg-alb` on the service ports, outbound open.
-- `sg-rds`: inbound 5432 only from `sg-eks-nodes`. No public rule exists.
+- **Database:** created by Terraform when `enable_database` is true. It allows
+  inbound 5432 only from the EKS cluster security group, and that rule exists only
+  when `enable_eks` is also true. Without EKS it has no inbound rules. It has no
+  outbound rules.
+- **EKS cluster:** the cluster security group is created by EKS. Terraform does not
+  define it. It references it in the database rule and outputs its ID.
+- **Load balancer:** its security groups are created and managed by the AWS Load
+  Balancer Controller, not by Terraform. `scripts/teardown-k8s.sh` waits for them
+  to be removed before Terraform is run.
+- **VPC default:** Terraform manages the default security group with no rules.
 
 ## Tags
 
