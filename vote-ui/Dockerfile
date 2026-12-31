@@ -24,8 +24,12 @@ WORKDIR /app
 ENV NODE_ENV=production
 ENV NEXT_TELEMETRY_DISABLED=1
 
-# Create non-root user
-RUN addgroup -S appgroup && adduser -S appuser -G appgroup
+# OS fix for busybox that node:24-alpine does not include yet. Remove this step
+# once the base image has it.
+RUN apk upgrade --no-cache busybox busybox-binsh ssl_client
+
+# Create non-root user with fixed ids; the Kubernetes manifest uses the same numbers
+RUN addgroup -S -g 10001 appgroup && adduser -S -u 10001 -G appgroup appuser
 
 # Copy only what Next.js needs to run
 COPY --from=builder /app/public ./public
