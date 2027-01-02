@@ -13,7 +13,7 @@ COPY src/ src/
 RUN ./mvnw package -DskipTests -q
 
 # ── Stage 2: runtime ─────────────────────────────────────────
-FROM eclipse-temurin:21-jre-alpine
+FROM eclipse-temurin:21-jre-alpine AS runtime
 
 WORKDIR /app
 

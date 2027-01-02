@@ -104,6 +104,8 @@ jobs:
           tags: ${{ env.IMAGE }}
           cache-from: type=gha,scope=${{ matrix.service }}
           cache-to: type=gha,mode=max,scope=${{ matrix.service }}
+          # Rebuild the final stage every time so OS fixes arrive; builder stages stay cached.
+          no-cache-filters: runtime
 
       # Accepted findings are listed with an expiry date in .trivyignore.yaml.
       - name: Scan OS packages (gate)
