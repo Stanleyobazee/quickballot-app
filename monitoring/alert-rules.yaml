@@ -1,0 +1,60 @@
+# Alert rules for the quickballot namespace. The Prometheus from the chart
+# selects PrometheusRule objects by the label release=<Helm release name> in
+# its own namespace, so the label and the namespace below must stay as they are.
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: quickballot
+  namespace: monitoring
+  labels:
+    release: kube-prometheus-stack
+spec:
+  groups:
+    - name: quickballot
+      rules:
+        - alert: QuickBallotPodRestarting
+          expr: increase(kube_pod_container_status_restarts_total{namespace="quickballot"}[15m]) >= 3
+          for: 1m
+          labels:
+            severity: warning
+          annotations:
+            summary: "{{ $labels.pod }} restarted {{ $value | printf \"%.0f\" }} times in 15 minutes"
+            description: "Container {{ $labels.container }} in pod {{ $labels.pod }} keeps restarting."
+
+        # A Deployment scaled to 0 (the idle colour) has zero desired replicas
+        # and is ignored. Service selectors are not exposed by kube-state-metrics,
+        # so the live colour cannot be used here. The idle colour is covered while
+        # it is scaled up, for example after a failed release.
+        - alert: QuickBallotDeploymentUnavailable
+          expr: |
+            kube_deployment_spec_replicas{namespace="quickballot"} > 0
+            and on (namespace, deployment)
+            kube_deployment_status_replicas_available{namespace="quickballot"} == 0
+          for: 5m
+          labels:
+            severity: critical
+          annotations:
+            summary: "Deployment {{ $labels.deployment }} has no available replicas"
+            description: "{{ $labels.deployment }} wants replicas but none have been available for 5 minutes."
+
+        - alert: QuickBallotNodeMemoryHigh
+          expr: (1 - node_memory_MemAvailable_bytes / node_memory_MemTotal_bytes) * 100 > 85
+          for: 10m
+          labels:
+            severity: warning
+          annotations:
+            summary: "Memory use on {{ $labels.instance }} is above 85%"
+            description: "{{ $labels.instance }} has used {{ $value | printf \"%.0f\" }}% of its memory for 10 minutes."
+
+        # Pods that finished (the migration Job) are not ready by definition and are excluded.
+        - alert: QuickBallotPodNotReady
+          expr: |
+            kube_pod_status_ready{namespace="quickballot", condition="false"} == 1
+            unless on (namespace, pod)
+            kube_pod_status_phase{namespace="quickballot", phase="Succeeded"} == 1
+          for: 5m
+          labels:
+            severity: warning
+          annotations:
+            summary: "Pod {{ $labels.pod }} has not been ready for 5 minutes"
+            description: "Pod {{ $labels.pod }} in namespace {{ $labels.namespace }} is not ready."
