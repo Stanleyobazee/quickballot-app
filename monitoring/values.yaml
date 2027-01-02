@@ -1,0 +1,128 @@
+# Values for prometheus-community/kube-prometheus-stack (version pinned in
+# scripts/install-monitoring.sh). Sized for two t3.medium nodes that also run
+# the application. Nothing here is persistent or public.
+
+# Alerts are visible in Prometheus only.
+alertmanager:
+  enabled: false
+
+prometheus:
+  prometheusSpec:
+    # Short retention and no volume: the data lives in an emptyDir and is lost
+    # when the pod restarts.
+    retention: 6h
+    storageSpec: {}
+    resources:
+      requests:
+        cpu: 200m
+        memory: 512Mi
+      limits:
+        cpu: "1"
+        memory: 1Gi
+
+prometheusOperator:
+  resources:
+    requests:
+      cpu: 50m
+      memory: 64Mi
+    limits:
+      cpu: 200m
+      memory: 128Mi
+  # The operator adds this container to the Prometheus pod.
+  prometheusConfigReloader:
+    resources:
+      requests:
+        cpu: 25m
+        memory: 32Mi
+      limits:
+        cpu: 100m
+        memory: 64Mi
+  admissionWebhooks:
+    patch:
+      resources:
+        requests:
+          cpu: 25m
+          memory: 32Mi
+        limits:
+          cpu: 100m
+          memory: 64Mi
+
+grafana:
+  # ClusterIP only: no Ingress and no load balancer. Reach it with kubectl port-forward.
+  service:
+    type: ClusterIP
+  ingress:
+    enabled: false
+  defaultDashboardsEnabled: true
+  # Created by scripts/install-monitoring.sh; the password is not stored in Git.
+  admin:
+    existingSecret: grafana-admin
+    userKey: admin-user
+    passwordKey: admin-password
+  resources:
+    requests:
+      cpu: 50m
+      memory: 128Mi
+    limits:
+      cpu: 200m
+      memory: 256Mi
+  sidecar:
+    resources:
+      requests:
+        cpu: 25m
+        memory: 64Mi
+      limits:
+        cpu: 100m
+        memory: 128Mi
+
+kube-state-metrics:
+  resources:
+    requests:
+      cpu: 25m
+      memory: 64Mi
+    limits:
+      cpu: 100m
+      memory: 128Mi
+
+prometheus-node-exporter:
+  resources:
+    requests:
+      cpu: 25m
+      memory: 32Mi
+    limits:
+      cpu: 100m
+      memory: 64Mi
+
+# EKS does not expose these control plane components, or kube-proxy metrics,
+# to Prometheus. Their targets and default rules would alert permanently.
+kubeEtcd:
+  enabled: false
+kubeScheduler:
+  enabled: false
+kubeControllerManager:
+  enabled: false
+kubeProxy:
+  enabled: false
+
+defaultRules:
+  rules:
+    etcd: false
+    kubeSchedulerAlerting: false
+    kubeSchedulerRecording: false
+    kubeControllerManager: false
+    kubeProxy: false
+    # No Alertmanager to monitor.
+    alertmanager: false
+    windows: false
+  disabled:
+    # Always firing, and there is no Alertmanager to use them.
+    Watchdog: true
+    InfoInhibitor: true
+    # Alertmanager is disabled, so these would fire permanently.
+    PrometheusNotConnectedToAlertmanagers: true
+    PrometheusErrorSendingAlertsToSomeAlertmanagers: true
+    PrometheusErrorSendingAlertsToAnyAlertmanager: true
+    # Blue-green keeps both colours running, so requests exceed one node's
+    # capacity by design and these two would fire permanently.
+    KubeCPUOvercommit: true
+    KubeMemoryOvercommit: true
