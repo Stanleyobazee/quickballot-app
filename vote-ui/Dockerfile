@@ -17,7 +17,7 @@ ENV NEXT_TELEMETRY_DISABLED=1
 RUN npm run build
 
 # ── Stage 3: runtime ─────────────────────────────────────────
-FROM node:24-alpine
+FROM node:24-alpine AS runtime
 
 WORKDIR /app
 

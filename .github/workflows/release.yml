@@ -96,6 +96,8 @@ jobs:
           tags: ${{ steps.meta.outputs.image }}
           cache-from: type=gha,scope=${{ matrix.service }}
           cache-to: type=gha,mode=max,scope=${{ matrix.service }}
+          # Rebuild the final stage every time so OS fixes arrive; builder stages stay cached.
+          no-cache-filters: runtime
 
       # The gate runs before any credentials are configured or anything is pushed.
       - name: Scan OS packages (gate)
